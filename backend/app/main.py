@@ -1,5 +1,7 @@
 import time
 import os
+import json
+from sqlalchemy import func
 from pathlib import Path
 from datetime import date
 from app.auth import get_current_user
@@ -548,12 +550,17 @@ def delete_course(
 
 # ---------------- AI ASSISTANT API ----------------
 
+
 class ChatRequest(BaseModel):
     message: str
 
 
 @app.post("/ai/chat")
-def ai_chat(request: ChatRequest):
+def ai_chat(
+    request: ChatRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     message = request.message.strip()
 
     if not message:
@@ -577,22 +584,89 @@ def ai_chat(request: ChatRequest):
         )
 
     try:
+        # Fetch latest student data from the database
+        total_students = (
+            db.query(func.count(Student.id)).scalar() or 0
+        )
+
+        student_records = (
+            db.query(Student)
+            .order_by(Student.id)
+            .limit(100)
+            .all()
+        )
+
+        students_data = [
+            {
+                "id": student.id,
+                "name": student.name,
+                "course": student.course,
+                "semester": student.semester,
+            }
+            for student in student_records
+        ]
+
+        # Fetch live attendance totals
+        attendance_rows = (
+            db.query(
+                Attendance.status,
+                func.count(Attendance.id),
+            )
+            .group_by(Attendance.status)
+            .all()
+        )
+
+        attendance_summary = {
+            status: count
+            for status, count in attendance_rows
+        }
+
+        # Fetch course information
+        course_records = (
+            db.query(Course)
+            .order_by(Course.name)
+            .all()
+        )
+
+        courses_data = [
+            {
+                "name": course.name,
+                "code": course.code,
+            }
+            for course in course_records
+        ]
+
+        campus_context = {
+            "total_students": total_students,
+            "student_records_in_context": len(students_data),
+            "student_records": students_data,
+            "attendance_summary": attendance_summary,
+            "courses": courses_data,
+        }
+
         client = genai.Client(api_key=api_key)
-        start_time = time.perf_counter()
+
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
-            contents=message,
+            contents=(
+                "CampusIQ live database information:\n"
+                f"{json.dumps(campus_context, ensure_ascii=False)}\n\n"
+                "User question:\n"
+                f"{message}"
+            ),
             config={
                 "system_instruction": (
-                    "You are CampusIQ AI Assistant, a helpful assistant "
-                    "for a college campus management system. Answer "
-                    "questions about students, attendance, courses, "
-                    "programming, and campus life. Be friendly, "
-                    "concise, and beginner-friendly. Never claim to have "
-                    "accessed student records or database information "
-                    "unless it was explicitly provided."
+                    "You are CampusIQ AI Assistant. Answer questions "
+                    "using the live campus data provided in the prompt. "
+                    "Use only the supplied data for student, attendance, "
+                    "and course facts. Do not invent records or numbers. "
+                    "The total student count is exact, but the student "
+                    "list may contain only the first 100 records. "
+                    "If requested information is not present, say so. "
+                    "Do not reveal private information unnecessarily. "
+                    "Be friendly, concise, and beginner-friendly."
                 ),
-                "max_output_tokens": 300,
+                "max_output_tokens": 500,
             },
         )
 
@@ -611,8 +685,8 @@ def ai_chat(request: ChatRequest):
 
     except HTTPException:
         raise
+
     except Exception as exc:
-        # Diagnostic details go to the backend terminal, not the API key.
         print(
             "Gemini API error:",
             type(exc).__name__,
@@ -621,6 +695,8 @@ def ai_chat(request: ChatRequest):
 
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini request failed: {type(exc).__name__}. "
-                   "Check the backend terminal for details.",
+            detail=(
+                f"Gemini request failed: {type(exc).__name__}. "
+                "Check the backend terminal for details."
+            ),
         )

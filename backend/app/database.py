@@ -43,12 +43,11 @@ engine = create_engine(
 SessionLocal = sessionmaker(
     autocommit=False,
     autoflush=False,
-    bind=engine,
+    bind=engine, 
 )
 
 # Base class for database models
 Base = declarative_base()
-
 
 # Provide a database session to API endpoints
 def get_db():
